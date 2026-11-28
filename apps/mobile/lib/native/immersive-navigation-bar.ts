@@ -17,8 +17,7 @@ export function useImmersiveNavigationBar(): void {
     void import("expo-navigation-bar")
       .then(async (NavigationBar) => {
         if (cancelled) return;
-        // A swipe reveals the bar over the app and it hides again; the app never resizes for it.
-        await NavigationBar.setBehaviorAsync("overlay-swipe").catch(() => undefined);
+        // Hidden until a swipe from the edge reveals it; Android hides it again by itself.
         await NavigationBar.setVisibilityAsync("hidden").catch(() => undefined);
       })
       .catch(() => undefined);
