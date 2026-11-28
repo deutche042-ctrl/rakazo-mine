@@ -22,6 +22,20 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # A React Native Gradle build needs more room than the runner image leaves on /,
+      # and the runner process dies once the disk fills. Drop what this build never uses.
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          android: false
+          tool-cache: false
+          dotnet: true
+          haskell: true
+          swap-storage: true
+
+      - name: Report free disk
+        run: df -h /
+
       - uses: pnpm/action-setup@v6
 
       - uses: actions/setup-node@v6
