@@ -61,12 +61,12 @@ jobs:
         working-directory: apps/mobile/android
         env:
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.daemon=false"
-        run: ./gradlew assembleDebug --no-daemon --stacktrace --console=plain -x lint -x test
+        run: ./gradlew assembleRelease --no-daemon --stacktrace --console=plain -x lint -x test
 
       - name: Upload the APK
         uses: actions/upload-artifact@v4
         with:
-          name: rakazo-debug-apk
-          path: apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          name: rakazo-apk
+          path: apps/mobile/android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 30
