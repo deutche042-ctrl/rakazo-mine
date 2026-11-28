@@ -1,0 +1,521 @@
+import { ph } from "@lingui/core/macro";
+import { useLingui } from "@lingui/react/macro";
+import type { BillingStatus, PlanLimits, UsageSummary } from "@rakazo/contracts";
+import { hasLab, modelCreditsUsd } from "@rakazo/contracts";
+import { accountDisplay, formatTimeUntil } from "@rakazo/core";
+import type { Href } from "expo-router";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
+import type { ComponentProps } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ScrollView, StyleSheet, Text, View } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
+import { OrganizationRowMenu } from "../../components/inbox/organization-menu";
+import { NativeActionButton } from "../../components/native/native-action-button";
+import { NativeSymbol } from "../../components/native/native-symbol";
+import {
+  ApprovalModeRow,
+  ApprovalRulesRow,
+} from "../../components/settings/approval-settings-rows";
+import {
+  SettingsGroup,
+  SettingsRow,
+  useStackedSettings,
+} from "../../components/settings/settings-group";
+import { SpendingLimitRow, useSpendingStatus } from "../../components/settings/spending-limit-row";
+import { AppMark } from "../../components/ui/app-mark";
+import { rpc } from "../../lib/api/api";
+import type { MobileMe } from "../../lib/api/mobile-types";
+import { errorText } from "../../lib/api/user-error";
+import { signOut } from "../../lib/auth/api-auth";
+import { replaceWithSignIn } from "../../lib/auth/auth-routing";
+import { selfHosted, showSelfHostedSupport } from "../../lib/billing/self-hosted-support";
+import { endCallBeforeSessionEnd } from "../../lib/calls/call-session";
+import { dateLocaleForUi, useUiLocale } from "../../lib/i18n/i18n";
+import { useSideInsets } from "../../lib/layout/side-insets";
+import { native, useMobileTokens, useThemedStyles } from "../../lib/native/native";
+import { formatUpdateLabel, getAppVersionInfo } from "../../lib/platform/app-version";
+import { openWriteReview, writeReviewUrl } from "../../lib/platform/store-review";
+import { openStoreListing, useStoreUpdateAvailable } from "../../lib/platform/store-update";
+import { ACCOUNT_SETTINGS } from "../../lib/query/settings-target";
+import { useApprovalSettings } from "../../lib/settings/approval-settings";
+import { openFromSettings, useRestoreSpaces } from "../../lib/settings/back-to-settings";
+import { createSettingsPageStyles } from "../../lib/settings/settings-page-styles";
+import { isSettingsLink, openFromSettingsSheet } from "../../lib/settings/settings-sheet";
+import { activeOrganization, useOrganizations } from "../../lib/spaces/organizations";
+import { confirmUnsentSendLoss } from "../../lib/thread/send/unsent-send-warning";
+
+type Icon = Pick<ComponentProps<typeof NativeSymbol>, "ios" | "android">;
+type SettingsLink = { title: string; href: Href; icon: Icon };
+
+/** The settings hub: the account, then shortcuts, settings and admin, each one row deep. */
+export default function Account() {
+  useRestoreSpaces();
+  const sideInsets = useSideInsets();
+  const { t } = useLingui();
+  const locale = useUiLocale();
+  const router = useRouter();
+  const tokens = useMobileTokens();
+  const { focus } = useLocalSearchParams<{ focus?: string }>();
+  const [me, setMe] = useState<MobileMe | null>(null);
+  const account = accountDisplay(me ?? {}, t`Your account`);
+  const [signingOut, setSigningOut] = useState(false);
+  // Held from the tap, so a second tap while the unsent-message check runs starts nothing.
+  const signOutStarted = useRef(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+  const [usage, setUsage] = useState<UsageSummary | null>(null);
+  // Subscription allowances and a credit balance show only for members who have them.
+  const [plans, setPlans] = useState<PlanLimits[]>([]);
+  const [creditsUsd, setCreditsUsd] = useState<number | null>(null);
+  const [media, setMedia] = useState<BillingStatus["media"]>();
+  // Messaging appears only on servers that have a chat app connected, as on web.
+  const [messagingEnabled, setMessagingEnabled] = useState(false);
+  const stacked = useStackedSettings();
+  const styles = useThemedStyles(createAccountStyles);
+  const versionInfo = getAppVersionInfo();
+  const updateLabel = formatUpdateLabel(versionInfo.update);
+  const versionAccessibility = [versionInfo.nativeLabel, updateLabel].filter(Boolean).join(". ");
+  const storeUpdateAvailable = useStoreUpdateAvailable();
+  const approvals = useApprovalSettings(ACCOUNT_SETTINGS);
+  const spending = useSpendingStatus();
+  const organizations = useOrganizations().data;
+
+  const icon = ({ ios, android }: Icon) => (
+    <NativeSymbol ios={ios} android={android} color={tokens.mutedForeground} />
+  );
+  const settingsLink = ({ title, href, icon: glyph }: SettingsLink) => (
+    <SettingsRow
+      key={typeof href === "string" ? href : href.pathname}
+      accessibilityRole="button"
+      chevron="right"
+      disabled={signingOut}
+      leading={icon(glyph)}
+      onPress={() => {
+        if (href === "/artifacts" || href === "/board") {
+          openFromSettings(router, { pathname: href }, "/account");
+        } else if (typeof href === "string" && isSettingsLink(href)) {
+          router.push(href);
+        } else {
+          openFromSettingsSheet(router, href);
+        }
+      }}
+      title={title}
+    />
+  );
+
+  // Read on every visit, so a name changed on the Account page shows on return.
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      void rpc("me")
+        .then((next) => {
+          if (active) setMe(next);
+        })
+        .catch(() => undefined);
+      return () => {
+        active = false;
+      };
+    }, []),
+  );
+
+  useEffect(() => {
+    void rpc("usage/summary")
+      .then(setUsage)
+      .catch(() => undefined);
+    void rpc("usage/limits")
+      .then(setPlans)
+      .catch(() => undefined);
+    void rpc("billing/status")
+      .then((status) => {
+        setCreditsUsd(modelCreditsUsd(status));
+        setMedia(status.media);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  // Checked on every visit, so a failed check never hides Messaging for good.
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      void rpc("messaging/status")
+        .then((status) => {
+          if (active) setMessagingEnabled(status.enabled);
+        })
+        .catch(() => undefined);
+      return () => {
+        active = false;
+      };
+    }, []),
+  );
+
+  const count = new Intl.NumberFormat(dateLocaleForUi(locale));
+  const usd = new Intl.NumberFormat(dateLocaleForUi(locale), {
+    style: "currency",
+    currency: "USD",
+  });
+  const tokenCount = (value: number | null | undefined) =>
+    value == null ? "—" : count.format(value);
+  const cost = (value: number | null | undefined) =>
+    value == null
+      ? undefined
+      : value > 0 && value < 0.01
+        ? `<${usd.format(0.01)}`
+        : usd.format(value);
+  const usageBlock = (
+    <SettingsRow
+      key="usage"
+      accessible
+      title={t`Usage`}
+      detail={
+        usage
+          ? t`${ph({ runs: count.format(usage.runs) })} runs, ${ph({ tokens: tokenCount(usage.totalTokens) })} tokens`
+          : undefined
+      }
+      value={cost(usage?.costUsd)}
+    />
+  );
+  const creditsRow =
+    creditsUsd !== null ? (
+      <SettingsRow
+        key="credits"
+        accessible
+        title={t`Credits`}
+        value={t`${ph({ amount: usd.format(creditsUsd) })} left`}
+      />
+    ) : null;
+  const mediaRow = media ? (
+    <SettingsRow
+      key="media"
+      accessible
+      title={t`Images and video`}
+      value={t`${ph({ left: usd.format(media.leftCents / 100) })} of ${ph({ limit: usd.format(media.limitCents / 100) })} left`}
+    />
+  ) : null;
+  const period = { session: t`Session`, week: t`Weekly`, month: t`Monthly` };
+  const planGroups = plans.map((plan) => (
+    <SettingsGroup
+      key={plan.credentialId}
+      label={plan.label === plan.name ? plan.name : `${plan.name} · ${plan.label}`}
+    >
+      {plan.windows.map((window) => {
+        const reset = formatTimeUntil(window.resetsAt, dateLocaleForUi(locale));
+        return (
+          <SettingsRow
+            key={window.period}
+            accessible
+            title={period[window.period]}
+            detail={reset ? t`Resets in ${ph({ reset })}` : undefined}
+            value={t`${ph({ used: Math.round(window.usedPercent) })}% used`}
+          />
+        );
+      })}
+    </SettingsGroup>
+  ));
+  const usageModels = usage?.models?.length ? (
+    <SettingsGroup>
+      {usage.models.map((row) => (
+        <SettingsRow
+          key={`${row.provider}:${row.model}`}
+          accessible
+          title={row.model}
+          detail={`${row.provider}, ${t`${ph({ calls: count.format(row.modelCalls) })} calls, ${ph({ tokens: tokenCount(row.totalTokens) })} tokens`}`}
+          value={cost(row.costUsd)}
+        />
+      ))}
+    </SettingsGroup>
+  ) : null;
+
+  async function handleSignOut() {
+    if (signOutStarted.current) return;
+    signOutStarted.current = true;
+    if (!(await confirmUnsentSendLoss("sign-out"))) {
+      signOutStarted.current = false;
+      return;
+    }
+    setSigningOut(true);
+    setSignOutError(null);
+    try {
+      // Hang up while the session still exists, so the server records the call's end.
+      await endCallBeforeSessionEnd();
+      await signOut();
+      replaceWithSignIn();
+    } catch (err) {
+      setSignOutError(errorText(err, t`Could not sign out`));
+      setSigningOut(false);
+      signOutStarted.current = false;
+    }
+  }
+
+  const shortcuts: SettingsLink[] = [
+    {
+      title: t`Integrations`,
+      href: "/integrations",
+      icon: { ios: "puzzlepiece.extension", android: "extension-puzzle-outline" },
+    },
+    {
+      title: t`Skills`,
+      href: "/skills",
+      icon: { ios: "scroll", android: "document-text-outline" },
+    },
+    {
+      title: t`Artifacts`,
+      href: "/artifacts",
+      icon: { ios: "folder", android: "folder-outline" },
+    },
+    {
+      title: t`Pages shared with you`,
+      href: "/shared-pages",
+      icon: { ios: "doc.on.doc", android: "documents-outline" },
+    },
+    ...(hasLab(me?.labs, "board")
+      ? [
+          {
+            title: t`Board`,
+            href: "/board",
+            icon: { ios: "rectangle.split.3x1", android: "grid-outline" },
+          } as const,
+        ]
+      : []),
+  ];
+
+  return (
+    <SafeAreaView edges={["bottom"]} style={styles.screen}>
+      <ScrollView
+        style={sideInsets}
+        contentContainerStyle={[styles.content, stacked && styles.compactContent]}
+        contentInsetAdjustmentBehavior="automatic"
+      >
+        {focus === "usage" ? (
+          <>
+            <SettingsGroup>
+              {usageBlock}
+              {creditsRow}
+              {mediaRow}
+            </SettingsGroup>
+            {planGroups}
+            {usageModels}
+          </>
+        ) : null}
+        <SettingsGroup>
+          <SettingsRow
+            key="profile"
+            accessibilityRole="button"
+            chevron="right"
+            detail={me?.email && account.label !== me.email ? me.email : undefined}
+            disabled={signingOut}
+            prominent
+            title={account.label}
+            onPress={() => router.push("/profile")}
+          />
+          {focus !== "usage" ? usageBlock : null}
+          {focus !== "usage" ? creditsRow : null}
+        </SettingsGroup>
+        {focus !== "usage" ? planGroups : null}
+
+        <SettingsGroup>{shortcuts.map(settingsLink)}</SettingsGroup>
+
+        <SettingsGroup>
+          {[
+            {
+              title: t`General`,
+              href: "/general",
+              icon: { ios: "gearshape", android: "settings-outline" },
+            } as const,
+            {
+              title: t`Models`,
+              href: "/models",
+              icon: { ios: "cpu", android: "hardware-chip-outline" },
+            } as const,
+          ].map(settingsLink)}
+          <ApprovalModeRow
+            key="approvals"
+            approvals={approvals}
+            disabled={signingOut}
+            leading={icon({ ios: "checkmark.shield", android: "shield-checkmark-outline" })}
+          />
+          {approvals.ruleCount ? (
+            <ApprovalRulesRow
+              key="approval-rules"
+              count={approvals.ruleCount}
+              disabled={signingOut}
+              leading={icon({ ios: "list.bullet", android: "list-outline" })}
+              onPress={() => router.push("/approvals")}
+            />
+          ) : null}
+          {settingsLink({
+            title: t`Vault`,
+            href: "/vault",
+            icon: { ios: "key", android: "key-outline" },
+          })}
+          {settingsLink({
+            title: t`Computers`,
+            href: "/computers",
+            icon: { ios: "desktopcomputer", android: "desktop-outline" },
+          })}
+          {me?.paymentWalletProvider
+            ? settingsLink({
+                title: t`Wallet`,
+                href: "/wallet",
+                icon: { ios: "wallet.pass", android: "wallet-outline" },
+              })
+            : null}
+          {spending?.shown ? (
+            <SpendingLimitRow
+              key="spending-limit"
+              status={spending}
+              disabled={signingOut}
+              leading={icon({ ios: "dollarsign.circle", android: "cash-outline" })}
+            />
+          ) : null}
+          {[
+            {
+              title: t`Memory`,
+              href: "/memory",
+              icon: { ios: "brain", android: { material: "brain" } },
+            } as const,
+            {
+              title: t`Voice`,
+              href: "/voice",
+              icon: { ios: "speaker.wave.2", android: "volume-high-outline" },
+            } as const,
+            ...(messagingEnabled
+              ? [
+                  {
+                    title: t`Messaging`,
+                    href: "/messaging",
+                    icon: { ios: "message", android: "chatbubble-outline" },
+                  } as const,
+                ]
+              : []),
+            ...(me?.labsAvailable?.length
+              ? [
+                  {
+                    title: t`Labs`,
+                    href: "/labs",
+                    icon: { ios: "flask", android: "flask-outline" },
+                  } as const,
+                ]
+              : []),
+          ].map(settingsLink)}
+        </SettingsGroup>
+
+        <SettingsGroup>
+          {organizations ? (
+            <OrganizationRowMenu
+              key="organization"
+              list={organizations}
+              onCreate={() => openFromSettingsSheet(router, "/new-organization")}
+              onSettings={() => router.push("/organization")}
+            >
+              <SettingsRow
+                accessible
+                accessibilityRole="button"
+                accessibilityLabel={t`Organization`}
+                accessibilityValue={{ text: activeOrganization(organizations)?.name }}
+                chevron="down"
+                leading={icon({ ios: "building.2", android: "business-outline" })}
+                title={t`Organization`}
+                value={activeOrganization(organizations)?.name}
+              />
+            </OrganizationRowMenu>
+          ) : null}
+          {settingsLink({
+            title: t`Spaces`,
+            href: "/spaces",
+            icon: { ios: "square.stack", android: "layers-outline" },
+          })}
+          {me?.billingEnabled
+            ? settingsLink({
+                title: t`Billing`,
+                href: "/billing",
+                icon: { ios: "creditcard", android: "card-outline" },
+              })
+            : null}
+        </SettingsGroup>
+
+        {writeReviewUrl() || selfHosted() ? (
+          <SettingsGroup>
+            {selfHosted() ? (
+              <SettingsRow
+                accessibilityRole="button"
+                leading={icon({ ios: "heart", android: "heart-outline" })}
+                title={t`Support Rakazo`}
+                onPress={showSelfHostedSupport}
+              />
+            ) : null}
+            {writeReviewUrl() ? (
+              <SettingsRow
+                accessibilityRole="button"
+                leading={icon({ ios: "star", android: "star-outline" })}
+                title={t`Rate Rakazo`}
+                onPress={openWriteReview}
+              />
+            ) : null}
+          </SettingsGroup>
+        ) : null}
+
+        <View style={styles.section}>
+          <NativeActionButton
+            disabled={signingOut}
+            fill
+            label={t`Sign out`}
+            onPress={() => void handleSignOut()}
+            prominence="secondary"
+          />
+          {signOutError ? (
+            <Text accessibilityRole="alert" style={styles.error}>
+              {signOutError}
+            </Text>
+          ) : null}
+        </View>
+
+        <View style={styles.about}>
+          <AppMark />
+          {versionInfo.nativeLabel || updateLabel ? (
+            <View
+              accessibilityLabel={versionAccessibility}
+              accessibilityRole="summary"
+              style={styles.versionFooter}
+            >
+              {versionInfo.nativeLabel ? (
+                <Text style={styles.versionLine}>{versionInfo.nativeLabel}</Text>
+              ) : null}
+              {updateLabel ? <Text style={styles.versionLine}>{updateLabel}</Text> : null}
+            </View>
+          ) : null}
+          {storeUpdateAvailable ? (
+            <NativeActionButton
+              label={t`Update`}
+              onPress={openStoreListing}
+              prominence="secondary"
+              size="compact"
+              style={styles.updateButton}
+            />
+          ) : null}
+        </View>
+      </ScrollView>
+    </SafeAreaView>
+  );
+}
+
+function createAccountStyles() {
+  return StyleSheet.create({
+    ...createSettingsPageStyles(),
+    about: {
+      alignItems: "center",
+      gap: 16,
+      paddingTop: 8,
+      paddingBottom: 22,
+    },
+    versionFooter: {
+      alignItems: "center",
+    },
+    updateButton: {
+      alignSelf: "center",
+    },
+    versionLine: {
+      color: native.secondaryLabel,
+      fontSize: 13,
+      textAlign: "center",
+    },
+  });
+}
